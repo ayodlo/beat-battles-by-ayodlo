@@ -236,16 +236,16 @@ What shapes the architecture:
 - Correctness matters for a few rules: one entry per user per battle, one vote per user per battle, and no voting for yourself.
 - Small team, low budget. Lean on managed services and keep one deployable.
 
-Rough numbers (my assumptions): 5k entries a week is about 40 GB/week of storage, which is cheap. 50k voters × 20 listens × 8 MB isnd that's the real cost driver.Votes peak at around 50 writes/sec, which is trivial for Postgres. The scaling problem is bandwidth, not compute or the dat
+Rough numbers (my assumptions): 5k entries a week is about 40 GB/week of storage, which is cheap. 50k voters × 20 listens × 8 MB is about 8 TB/week of egress, and that's the real cost driver. Votes peak at around 50 writes/sec, which is trivial for Postgres. The scaling problem is bandwidth, not compute or the database.
 
 2. High-level architecture
 
 Browser (Next.js / React 19)
 │
-├─► Next.js monolith ──► Postgry rules)
-│ ├ Server Components (reads, direct SQL)
-│ ├ Route Handlers /api/\* (
-│ └ Server Actions (admin mutations + revalidatePath)
+├─► Next.js monolith ──► Postgres (integrity rules)
+│     ├ Server Components (reads, direct SQL)
+│     ├ Route Handlers /api/* (upload, vote, playback)
+│     └ Server Actions (admin mutations + revalidatePath)
 │
 ├─► Clerk (identity, sessions)
 │
@@ -254,149 +254,93 @@ Browser (Next.js / React 19)
 3. Each decision and why
 
 Decision: One Next.js app (monolith)
-Reasoning: One deployable holds Shis scale, splitting into services
-adds network hops and operational work and buys nothing.
-Trade-off accepted: You can't sca's fine until media processing or
-real-time features need it.
+Reasoning: One deployable holds the UI, API and admin. At this scale, splitting into services adds network hops and operational work and buys nothing.
+Trade-off accepted: You can't scale parts independently, but that's fine until media processing or real-time features need it.
 ─────────────────────────────────
 Decision: Server Components query the DB directly
-Reasoning: Read-heavy pages rendetra API layer, and revalidatePath
-after admin changes keeps cached pages fresh.
-Trade-off accepted: Reads are tieg model.
-────────────────────────────────────────
+Reasoning: Read-heavy pages render on the server with no extra API layer, and revalidatePath after admin changes keeps cached pages fresh.
+Trade-off accepted: Reads are tied to the DB and the rendering model.
+─────────────────────────────────
 Decision: Postgres, not NoSQL
-Reasoning: The data is relational (Battle → Submission → Vote), and the hard requirements are
-integrity rules. A relational dtively.
+Reasoning: The data is relational (Battle → Submission → Vote), and the hard requirements are integrity rules. A relational DB enforces them declaratively.
 Trade-off accepted: Scaling writes horizontally is harder, but the write rate doesn't need it.
 ─────────────────────────────────
 Decision: Raw pg instead of Prisma (commit 99ec073a)
-Reasoning: Full control over SQL er dependencies, and no ORM
-cold-start overhead.
-Trade-off accepted: No generated igrations are hand-written in
-db/schema.sql.
+Reasoning: Full control over SQL, fewer dependencies, and no ORM cold-start overhead.
+Trade-off accepted: No generated types, and migrations are hand-written in db/schema.sql.
 ─────────────────────────────────
 Decision: Clerk for auth
-Reasoning: Identity is a solved p or session security yourself is
-pure risk.
-Trade-off accepted: Vendor lock-itable.
-────────────────────────────────────────
-Decision: No User table; username
+Reasoning: Identity is a solved problem. Rolling passwords or session security yourself is pure risk.
+Trade-off accepted: Vendor lock-in, but it's swappable.
+─────────────────────────────────
+Decision: No User table; username denormalized onto Submission
 Reasoning: Avoids a join and a webhook sync job with Clerk.
-Trade-off accepted: The name goeseir account.
-────────────────────────────────────────
+Trade-off accepted: The name goes stale if a user renames their account.
+─────────────────────────────────
 Decision: S3 plus presigned URLs
-Reasoning: Audio never passes through the app server, which avoids serverless body-size and
-timeout limits and app bandwidtvate and access is granted per
-request by signing.
-Trade-off accepted: Integrity cheize" step, which has to be done
-carefully (see section 5).
+Reasoning: Audio never passes through the app server, which avoids serverless body-size and timeout limits and app bandwidth cost. The bucket stays private and access is granted per request by signing.
+Trade-off accepted: Integrity checks move to a "finalize" step, which has to be done carefully (see section 5).
 ─────────────────────────────────
 Decision: UTC pinned in the DB driver (lib/db.ts)
-Reasoning: Deadlines and countdowand client. The session timezoneand
-the TIMESTAMP parser are both f
+Reasoning: Deadlines and countdowns must agree across DB, server and client. The session timezone and the TIMESTAMP parser are both forced to UTC.
 Trade-off accepted: None really. It's just discipline.
 ─────────────────────────────────
 Decision: npm workspaces monorepo with an empty apps/ws-server
-Reasoning: Leaves room for a realoard) that has a different load
-profile from request/response work.
-Trade-off accepted: It's a placehxists yet.
-────────────────────────────────────────
-Decision: Docker Compose for Post
+Reasoning: Leaves room for a real-time service (live leaderboard) that has a different load profile from request/response work.
+Trade-off accepted: It's a placeholder, and nothing real-time exists yet.
+─────────────────────────────────
+Decision: Docker Compose for Postgres
 Reasoning: Reproducible local setup, with the port bound to localhost only.
-Trade-off accepted: —
+Trade-off accepted: None.
 
 4. Deep dives (about 12 min)
 
-A. Upload is a three-step handshaS3 → finalize)
+A. Upload is a three-step handshake (create → S3 → finalize)
 
-1. create: check auth, the MIME allowlist, size ≤ 10 MB and that the user hasn't already entered.
-   Return a 60-second presigned Psubmissions/{battleId}/{userId}/{ts}-{sanitizedName}.
-2. The browser PUTs the file stra
+1. create: check auth, the MIME allowlist, size ≤ 10 MB and that the user hasn't already entered. Return a 60-second presigned PUT URL for the key submissions/{battleId}/{userId}/{ts}-{sanitizedName}.
+2. The browser PUTs the file straight to S3.
 3. finalize: insert the Submission row.
 
-Why: the short expiry limits abuse, the key prefix keeps users' files isolated, and the app
-server only handles small JSON re
+Why: the short expiry limits abuse, the key prefix keeps users' files isolated, and the app server only handles small JSON requests.
 
-B. Vote integrity is enforced by ion checks
+B. Vote integrity is enforced by the database, not by application checks
 
 - UNIQUE(userId, battleId) on Vote, plus INSERT … ON CONFLICT DO UPDATE.
-- It's atomic and idempotent, so ce, and changing your vote is thesame operation as casting it.
-- The application checks run in os open, submission belongs to thebattle, not your own beat) and come before the upsert.
-- Point to make: "check then inses under concurrent requests. Aconstraint can't be raced.
+- It's atomic and idempotent, so there's no race, and changing your vote is the same operation as casting it.
+- The application checks run in order (authenticated, battle exists, battle open, submission belongs to the battle, not your own beat) and come before the upsert.
+- Point to make: "check then insert" breaks under concurrent requests. A unique constraint can't be raced.
 
 C. Playback
 
-- The server signs a GET URL thatthe bucket never has to be public.
+- The server signs a short-lived (5-minute) GET URL and the client streams from S3. The bucket never has to be public.
 
 D. Admin
 
-- /admin checks the user against an ADMIN_USER_IDS env allowlist. Server Actions run winner
-  selection inside a transaction(and sets the new one, so ahalf-finished state is never visible.
+- /admin checks the user against an ADMIN_USER_IDS env allowlist.
+- Server Actions run winner selection inside a transaction: clear the old placement and set the new one, so a half-finished state is never visible.
 
 5. Weaknesses I'd raise myself
 
 Interviewers reward this part. These are all present in the current code:
 
-1. Finalize trusts the client. It exists in S3 or that fileKey isunder the caller's own prefix, so a user could claim someone else's file. Fix: call HeadObject
-   before inserting and build the
+1. Finalize trusts the client. It never checks that the file exists in S3 or that fileKey is under the caller's own prefix, so a user could claim someone else's file. Fix: call HeadObject before inserting and build the key and URL server-side.
 2. Finalize doesn't check that the battle is open. The vote route does, so this is inconsistent.
-3. Declared size and type aren't ned POST with content-length-range.
+3. Declared size and type aren't enforced by S3. Fix: use a presigned POST with content-length-range.
 4. Playback signs any key for any logged-in user. Fix: confirm the key exists in Submission.
-5. Duplicate submit is check-thenll prevents duplicates, but a racereturns a 500 instead of a 409.
-6. endsAt isn't enforced. Closingtep. Fix: a server-side deadlinecheck plus a scheduled job to auto-close.
-7. Vote counts are computed by loOUP BY submissionId, and addindexes on Submission(battleId), Vote(battleId, submissionId) and Battle(status, createdAt).
-8. Broken wiring. ListenVote.tsx:he route is at/api/submissions/playback.
-9. Middleware protects routes thapload, /profile). The APIs are only safe because each handler calls auth() itself.
+5. Duplicate submit is check-then-insert. The unique index still prevents duplicates, but a race returns a 500 instead of a 409. Fix: catch the unique-violation error and map it to 409.
+6. endsAt isn't enforced. Closing a battle is a manual admin step. Fix: a server-side deadline check plus a scheduled job to auto-close.
+7. Vote counts are computed by loading every vote row. Fix: SELECT … GROUP BY submissionId, and add indexes on Submission(battleId), Vote(battleId, submissionId) and Battle(status, createdAt).
+8. Broken wiring. ListenVote.tsx calls /api/playback, but the route is at /api/submissions/playback.
+9. Middleware only protects routes that don't exist (/dashboard, /upload, /profile). The APIs are only safe because each handler calls auth() itself.
 
-10. How it would scale (about 8 min)
+6. How it would scale (about 8 min)
 
-11. CDN for audio (CloudFront with signed cookies). This is the biggest win, since egress is the
-    cost.
-12. Async processing. An S3 event goes to SQS, and a worker validates the audio, extracts
-    duration, makes a preview clip duplicates.
-13. Real-time leaderboard in ws-server, fed by Postgres LISTEN/NOTIFY or Redis pub/sub. Product
-    trade-off: live counts encouraight hide them until the battlecloses.
-14. Read scaling. Use ISR or cachiry first, then read replicas, andPgBouncer because each serverless instance opens its own pool.
-15. Abuse controls. Rate limits, Cge gates. Clerk proves who someoneis, but one person can still create many accounts.
+1. CDN for audio (CloudFront with signed cookies). This is the biggest win, since egress is the cost.
+2. Async processing. An S3 event goes to SQS, and a worker validates the audio, extracts duration, makes a preview clip and hashes the file to catch duplicates.
+3. Real-time leaderboard in ws-server, fed by Postgres LISTEN/NOTIFY or Redis pub/sub. Product trade-off: live counts encourage bandwagon voting, so I might hide them until the battle closes.
+4. Read scaling. Use ISR or caching first, then read replicas, and PgBouncer because each serverless instance opens its own pool.
+5. Abuse controls. Rate limits, CAPTCHA and account-age gates. Clerk proves who someone is, but one person can still create many accounts.
 
-16. Closing summary
+7. Closing summary
 
-"I built a monolith because the team and the traffic are small. The two things that actually need
-careful design are both handled as bypass the app through presigned S3 URLs, and the voting rules are enforced by database constraints instead of application
-checks. The known gaps are all in deadline enforcement, and thescaling path is a CDN first, then a processing queue, then real-time."
-
----
-
-I can also turn this into a shareable one-page cheat sheet with an architecture diagram, or fix
-the weaknesses in section 5 if yoready solved.
-
-✻ Cogitated for 46s · done 10:19 PM
-
-❯ make the one-page cheat sheet witnd place it in the root directoryof this repo
-
-● Write(~\OneDrive\Desktop\projects\Javascript\beat-battles-by-ayodlo\SYSTEM_DESIGN_CHEATSHEET.md)
-Wrote 94 lines to~\OneDrive\Desktop\projects\Javascript\beat-battles-by-ayodlo\SYSTEM_DESIGN_CHEATSHEET.md
-
-# Beat Battles: System Des
-
-> **Prompt:** Producers upe. The community listens and
-> votes. An admin crowns a winner, and past battles stay browsable.
-
-## Core insight
-
-**Big files, small metadata. Bandwidth is the scaling problem, not compute.**
-Estimate: 5k entries/week s × 20 listens × 8 MB ≈ **8
-TB/week of egress**. Votes peak at about 50 writes/sec, which Postgres handles easi
-… +87 lines (~4 KB)
-
-I made the cheat sheet at C:\Userects\Javascript\beat-battles-by-ayodlo\SYSTEM_DESIGN_CHEATSHEET.md, in the repo root.
-
-The diagrams are Mermaid code blocks. They render as real diagrams on GitHub and in VS Code's
-Markdown preview, but other viewe haven't previewed the file, so Ihaven't seen the diagrams render yet. There are two of them:
-
-- Architecture: browser, the NextS3, with a thick arrow for audiogoing straight from the browser to S3 and skipping the app server.
-- Upload flow: the create, directps.
-
-The rest of the page covers the ce bottleneck), a table of eachdecision with its reasoning and trade-off, the data model, the 8 known gaps, the scaling path, a 45-minute interview plan and a cl
-
-I haven't committed it. It's sittedge/mcp.md.
+"I built a monolith because the team and the traffic are small. The two things that actually need careful design are both handled: large files bypass the app through presigned S3 URLs, and the voting rules are enforced by database constraints instead of application checks. The known gaps are all in finalize validation and deadline enforcement, and the scaling path is a CDN first, then a processing queue, then real-time."
